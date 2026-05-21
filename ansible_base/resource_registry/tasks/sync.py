@@ -267,13 +267,45 @@ def get_remote_assignments(api_client: ResourceAPIClient, page_size: int | None 
     return RemoteAssignmentFetcher(api_client, page_size=page_size).fetch()
 
 
+def get_registry_model_names() -> set[str]:
+    """Return the set of short model names tracked by the resource registry.
+
+    The resource registry defines which models the remote resource server
+    manages (e.g. Organization, Team, User).  Models in the RBAC
+    permission_registry but absent from the resource registry (e.g.
+    JobTemplate in AWX) are local-only: the remote server is not
+    authoritative for their assignments.
+
+    Returns lowercase short model names (e.g. {'organization', 'team', 'user'}).
+    Returns an empty set if the registry is not configured.
+    """
+    registry = get_registry()
+    if not registry:
+        return set()
+    # registry.get_resources() keys are model_labels like "app_label.ModelName"
+    return {label.split('.')[1].lower() for label in registry.get_resources()}
+
+
 def get_local_assignments() -> set[AssignmentTuple]:
-    """Get local assignments and convert to tuples."""
+    """Get local assignments and convert to tuples.
+
+    Only includes assignments for models where the remote resource server is
+    authoritative.  A model is authoritative when it is registered in the
+    resource registry (i.e. appears in ``get_registry().get_resources()``).
+
+    Models in the RBAC permission_registry but absent from the resource
+    registry (e.g. JobTemplate in AWX) are excluded.  The remote server does
+    not manage those models' resources, so it cannot reliably serve as the
+    source of truth for their role assignments.  Including them would cause
+    ``_sync_assignments`` to delete them whenever the remote's result set does
+    not contain a matching entry.
+    """
     if not is_rbac_installed():
         raise RuntimeError("get_local_assignments requires ansible_base.rbac to be installed")
     from ansible_base.rbac.models.role import RoleTeamAssignment, RoleUserAssignment
 
     assignments = set()
+    registry_model_names = get_registry_model_names()
 
     # Get user assignments
     for assignment in RoleUserAssignment.objects.select_related('user', 'role_definition').all():
@@ -288,6 +320,16 @@ def get_local_assignments() -> set[AssignmentTuple]:
         object_id = assignment.object_id
         ansible_id_or_pk = None
         if object_id and assignment.content_type:
+            # Skip object-scoped assignments for models not in the resource
+            # registry.  The remote is not authoritative for those models, so
+            # including them risks erroneous deletion during sync.
+            if assignment.content_type.model not in registry_model_names:
+                logger.debug(
+                    "Skipping local user assignment for model %s (not in resource registry): %s",
+                    assignment.content_type.model,
+                    assignment,
+                )
+                continue
             ansible_id_or_pk = get_ansible_id_or_pk(assignment)
 
         assignments.add(
@@ -304,7 +346,7 @@ def get_local_assignments() -> set[AssignmentTuple]:
         try:
             team_resource = Resource.get_resource_for_object(assignment.team)
         except Resource.DoesNotExist:
-            # Skip assignments where the user doesn't have a resource
+            # Skip assignments where the team doesn't have a resource
             continue
         team_ansible_id = team_resource.ansible_id
 
@@ -312,6 +354,16 @@ def get_local_assignments() -> set[AssignmentTuple]:
         object_id = assignment.object_id
         ansible_id_or_pk = None
         if object_id and assignment.content_type:
+            # Skip object-scoped assignments for models not in the resource
+            # registry.  The remote is not authoritative for those models, so
+            # including them risks erroneous deletion during sync.
+            if assignment.content_type.model not in registry_model_names:
+                logger.debug(
+                    "Skipping local team assignment for model %s (not in resource registry): %s",
+                    assignment.content_type.model,
+                    assignment,
+                )
+                continue
             # For object-scoped assignments, try to get the object's ansible_id
             ansible_id_or_pk = get_ansible_id_or_pk(assignment)
 
