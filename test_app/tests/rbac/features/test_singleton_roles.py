@@ -119,3 +119,34 @@ def test_remove_invalid_user_singleton_assignment(rando, global_inv_rd):
 
     # should still be able to remove the permission, even if the configuration is invalid
     global_inv_rd.remove_global_permission(rando)
+
+
+@pytest.mark.django_db
+def test_give_global_permission_handles_duplicates(rando, global_inv_rd):
+    """Regression test for AAP-72477: give_global_permission should handle
+    pre-existing duplicate RoleUserAssignment rows gracefully instead of
+    raising MultipleObjectsReturned.
+
+    When object_role is NULL (global roles), PostgreSQL does not enforce
+    unique_together, allowing duplicate rows. If duplicates exist,
+    give_global_permission should deduplicate and return a valid assignment.
+    """
+    from ansible_base.rbac.models import RoleUserAssignment
+
+    # Create the first (legitimate) global assignment
+    global_inv_rd.give_global_permission(rando)
+    assert RoleUserAssignment.objects.filter(user=rando, role_definition=global_inv_rd, object_role=None).count() == 1
+
+    # Manually insert a duplicate row to simulate the bug condition.
+    # This bypasses model validation, mimicking what the AWX migration 0202 did.
+    RoleUserAssignment.objects.create(user=rando, role_definition=global_inv_rd)
+    assert RoleUserAssignment.objects.filter(user=rando, role_definition=global_inv_rd, object_role=None).count() == 2
+
+    # Calling give_global_permission again should NOT raise MultipleObjectsReturned.
+    # It should deduplicate and return a valid assignment.
+    assignment = global_inv_rd.give_global_permission(rando)
+    assert assignment is not None
+    assert assignment.user == rando
+
+    # After deduplication, there should be exactly 1 assignment
+    assert RoleUserAssignment.objects.filter(user=rando, role_definition=global_inv_rd, object_role=None).count() == 1

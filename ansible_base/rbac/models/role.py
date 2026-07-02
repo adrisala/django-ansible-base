@@ -238,7 +238,17 @@ class RoleDefinition(CommonModel):
             raise RuntimeError(f'Cannot {giving and "give" or "remove"} permission for {actor}, must be a user or team')
 
         if giving:
-            assignment, _ = cls.objects.get_or_create(**kwargs)
+            try:
+                assignment, _ = cls.objects.get_or_create(**kwargs)
+            except cls.MultipleObjectsReturned:
+                # Deduplicate: keep the oldest assignment, delete the rest.
+                # This can happen when object_role is NULL (global roles)
+                # because PostgreSQL does not enforce unique_together for
+                # NULL columns, allowing duplicate rows to be inserted.
+                duplicates = cls.objects.filter(**kwargs).order_by('id')
+                assignment = duplicates.first()
+                cls.objects.filter(**kwargs).exclude(pk=assignment.pk).delete()
+                logger.warning("Deleted duplicate %s entries for %s, kept pk=%s", cls.__name__, actor, assignment.pk)
         else:
             assignment = cls.objects.filter(**kwargs).first()
             if assignment:
